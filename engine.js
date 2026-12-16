@@ -4,8 +4,26 @@
 function parseTranscript(obj) {
   const arr = Array.isArray(obj) ? obj : (obj.segments || []).flatMap(s => s.words || []);
   return arr
-    .map(w => ({ text: String(w.text ?? w.word ?? '').trim(), start: +w.start, end: +w.end }))
+    .map(w => ({ text: String(w.text ?? w.word ?? '').trim(), start: +w.start, end: +w.end, key: !!w.key }))
     .filter(w => w.text && w.end >= w.start);
+}
+
+// Editable text form: one word per line, "start end word"; a leading * marks a keyword.
+function wordsToText(words) {
+  return words.map(w => `${w.start.toFixed(2)} ${w.end.toFixed(2)} ${w.key ? '*' : ''}${w.text}`).join('\n');
+}
+
+function textToWords(s) {
+  const out = [];
+  s.split('\n').forEach((ln, i) => {
+    if (!ln.trim()) return;
+    const m = ln.match(/^\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\S.*)$/);
+    if (!m) throw new Error(`line ${i + 1}: expected "start end word"`);
+    const [, a, b, t] = m;
+    if (+b < +a) throw new Error(`line ${i + 1}: end is before start`);
+    out.push({ text: t.replace(/^\*/, '').trim(), start: +a, end: +b, key: t.startsWith('*') });
+  });
+  return out.sort((x, y) => x.start - y.start);
 }
 
 // Break words into caption lines: max chars, max words, sentence end, or a pause.
@@ -46,4 +64,4 @@ function demoWords(text, duration) {
   return ws.map((w, i) => ({ text: w, start: i * step, end: i * step + step * 0.9 }));
 }
 
-if (typeof module !== 'undefined') module.exports = { parseTranscript, groupLines, lineAt, progress, demoWords };
+if (typeof module !== 'undefined') module.exports = { parseTranscript, wordsToText, textToWords, groupLines, lineAt, progress, demoWords };

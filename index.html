@@ -4,20 +4,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Caption Studio</title>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@600;800;900&family=Kaushan+Script&family=Montserrat:wght@700&family=Oswald:wght@700&family=Poppins:wght@600&family=Saira:wdth,wght@125,800&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@600;800;900&family=Kalam&family=Kaushan+Script&family=Montserrat:wght@700&family=Mukta:wght@600;700;800&family=Oswald:wght@700&family=Poppins:wght@600&family=Saira:wdth,wght@125,800&display=swap">
 <style>
-  body { margin: 0; display: flex; gap: 24px; padding: 24px; background: #111; color: #eee; font: 14px system-ui, sans-serif; min-height: 100vh; box-sizing: border-box; }
-  #cv { max-height: calc(100vh - 48px); max-width: 60vw; background: #000; border-radius: 8px; }
-  aside { width: 300px; display: flex; flex-direction: column; gap: 14px; }
+  body { margin: 0; display: flex; gap: 24px; padding: 24px; background: #111; color: #eee; font: 14px system-ui, sans-serif; height: 100vh; box-sizing: border-box; }
+  #cv { max-height: 100%; max-width: 60vw; background: #000; border-radius: 8px; align-self: flex-start; }
+  aside { width: 320px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; padding-right: 6px; }
   label { display: flex; flex-direction: column; gap: 4px; color: #aaa; }
+  h3 { margin: 6px 0 0; font-size: 13px; color: #3ecf8e; text-transform: uppercase; letter-spacing: .05em; }
   .styles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-  .styles button, .row button { padding: 8px; border: 1px solid #333; background: #1c1c1c; color: #eee; border-radius: 6px; cursor: pointer; }
+  button { padding: 8px; border: 1px solid #333; background: #1c1c1c; color: #eee; border-radius: 6px; cursor: pointer; }
   .styles button[aria-pressed=true] { border-color: #3ecf8e; background: #16392a; }
   .row { display: flex; gap: 6px; align-items: center; }
-  .row button { flex: 1; }
+  .row > * { flex: 1; }
   #export { background: #3ecf8e; color: #000; font-weight: 600; border: 0; }
   #status { color: #888; min-height: 2.6em; }
   input[type=range] { width: 100%; }
+  input[type=color] { height: 34px; padding: 0; border: 1px solid #333; background: none; }
+  textarea { height: 180px; background: #0b0b0b; color: #ddd; border: 1px solid #333; border-radius: 6px; font: 12px/1.5 ui-monospace, monospace; padding: 8px; resize: vertical; }
+  small { color: #777; }
 </style>
 </head>
 <body>
@@ -26,11 +30,23 @@
   <h2 style="margin:0">Caption Studio</h2>
   <label>Video <input type="file" id="videoFile" accept="video/*"></label>
   <label>Transcript (Whisper JSON or [{text,start,end}]) <input type="file" id="transcriptFile" accept=".json,application/json"></label>
+
+  <h3>Style</h3>
   <div class="styles" id="styles"></div>
-  <div class="row"><button id="play">Play / Pause</button><span id="time">0.0s</span></div>
-  <input type="range" id="seek" min="0" max="1" step="0.01" value="0">
-  <label>Vertical position <input type="range" id="posY" min="0.15" max="0.9" step="0.01" value="0.65"></label>
-  <label>Size <input type="range" id="scale" min="0.5" max="2" step="0.05" value="1"></label>
+  <div class="row"><label>Accent colour <input type="color" id="accent"></label><button id="accentReset" style="flex:0 0 auto;align-self:flex-end">Reset</button></div>
+  <label>Vertical position <input type="range" id="posY" min="0.15" max="0.9" step="0.01"></label>
+  <label>Size <input type="range" id="scale" min="0.5" max="2" step="0.05"></label>
+  <label>Max characters per line: <span id="maxCharsOut"></span> <input type="range" id="maxChars" min="0" max="40" step="1"></label>
+
+  <h3>Playback</h3>
+  <div class="row"><button id="play">Play / Pause</button><span id="time" style="flex:0 0 60px">0.0s</span></div>
+  <input type="range" id="seek" min="0" max="1" step="0.001" value="0">
+
+  <h3>Transcript</h3>
+  <textarea id="words" spellcheck="false"></textarea>
+  <small>One word per line: <code>start end word</code> (seconds). Start a word with <code>*</code> to make it the Spotlight keyword.</small>
+  <div class="row"><button id="applyWords">Apply edits</button><button id="saveWords">Download JSON</button></div>
+
   <div class="row"><button id="export">Export video</button></div>
   <div id="status">Demo text shown. Load a video and its transcript.</div>
 </aside>
@@ -44,12 +60,25 @@ const $ = id => document.getElementById(id);
 const status = s => ($('status').textContent = s);
 const DEMO = 'Hello and welcome to Caption Studio. Pick a style on the right, load your own video and transcript, then export.';
 const q = new URLSearchParams(location.search);       // ?style=Wave&t=2.5 freezes a frame (used for screenshots)
-const opts = { y: 0.65, scale: 1 };
 
-// ---------- drawing helpers ----------
+// ---------- helpers ----------
+const DEV = /[ऀ-ॿ]/;                       // Devanagari (Nepali, Hindi, Marathi)
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)).join(',');
+const lighten = (h, t) => '#' + [1, 3, 5].map(i => Math.round(parseInt(h.slice(i, i + 2), 16) * (1 - t) + 255 * t).toString(16).padStart(2, '0')).join('');
+
+// Font for one word: the Latin face, or a Devanagari face when the word needs it. "$" = size.
+function F(w, size, latin, dev, extra = {}) {
+  const d = DEV.test(w.text);
+  return { size, dev: d, font: (d ? dev : latin).replace('$', size + 'px'),
+    text: extra.upper ? w.text.toUpperCase() : w.text,
+    ls: d ? 0 : extra.ls || 0,                         // letter-spacing breaks Devanagari shaping
+    stretch: d ? 'normal' : extra.stretch };
+}
+
 function setFont(c, f) { c.font = f.font; c.fontStretch = f.stretch || 'normal'; c.letterSpacing = (f.ls || 0) + 'px'; }
 
-// Wrap words into centred rows. fontOf(word) -> {font, size, text, ls?, stretch?}
+// Wrap words into centred rows. fontOf(word) -> F(...)
 function layout(c, words, fontOf, maxW, lh, cx, cy) {
   const items = words.map(w => { const f = fontOf(w); setFont(c, f); return { w, f, width: c.measureText(f.text).width }; });
   const rows = [];
@@ -95,53 +124,55 @@ function shimmer(c, x0, x1, base, band, t, period) {
 
 const isOn = (w, t) => t >= w.start && t < w.end + 0.05;
 
-// ---------- styles (measured looks, own implementation) ----------
-// draw(c, s, t, W, H): s = {line, index, lines}; size is a fraction of frame height.
+// ---------- styles ----------
+// draw(c, s, t, W, H, a): s = {line, index, lines}; a = accent colour (#rrggbb); size is a fraction of frame height.
 const STYLES = {
-  'Karaoke Box': { maxChars: 26, draw(c, s, t, W, H) {
+  'Karaoke Box': { maxChars: 26, accent: '#000000', draw(c, s, t, W, H, a) {
     const size = H * 0.036 * opts.scale;
-    const L = layout(c, s.line.words, w => ({ font: `600 ${size}px Poppins`, size, text: w.text }), W * 0.86, 1.25, W / 2, H * opts.y);
+    const L = layout(c, s.line.words, w => F(w, size, '600 $ Poppins', '600 $ Poppins'), W * 0.86, 1.3, W / 2, H * opts.y);
     c.fillStyle = '#fff';
     c.beginPath(); c.roundRect(L.left - 0.375 * size, L.top - 0.1 * size, L.right - L.left + 0.75 * size, L.bottom - L.top + 0.2 * size, 0.15 * size); c.fill();
-    for (const it of L.items) { drawItem(c, it, 'rgba(31,32,34,.25)'); drawItem(c, it, '#000', [], progress(it.w, t, 0.18)); }
+    for (const it of L.items) { drawItem(c, it, 'rgba(31,32,34,.25)'); drawItem(c, it, a, [], progress(it.w, t, 0.18)); }
   } },
 
-  'Wave': { maxChars: 30, draw(c, s, t, W, H) {
+  'Wave': { maxChars: 30, accent: '#FFF368', draw(c, s, t, W, H, a) {
     const size = H * 0.042 * opts.scale, k = size / 96;
-    const L = layout(c, s.line.words, w => ({ font: `${size}px Anton`, size, text: w.text.toUpperCase() }), W * 0.88, 1.15, W / 2, H * opts.y);
-    c.save(); c.fillStyle = '#FFF368'; c.shadowColor = 'rgba(255,243,104,.75)'; c.shadowBlur = 30 * k;
+    const L = layout(c, s.line.words, w => F(w, size, '$ Anton', '800 $ Mukta', { upper: true }), W * 0.88, 1.2, W / 2, H * opts.y);
+    c.save(); c.fillStyle = a; c.shadowColor = `rgba(${rgb(a)},.75)`; c.shadowBlur = 30 * k;
     let i = 0;
     for (const it of L.items) {
       setFont(c, it.f);
+      // Latin waves letter by letter; Devanagari waves as whole words so conjuncts stay joined.
+      const parts = it.f.dev ? [it.f.text] : [...graphemes.segment(it.f.text)].map(g => g.segment);
       let x = it.x;
-      for (const ch of it.f.text) {   // each letter rides a sine wave, phase-shifted along the line
-        c.fillText(ch, x, it.y + 0.04 * size * Math.sin(2 * Math.PI * t / 1.3 - 0.157 * i));
-        x += c.measureText(ch).width; i++;
+      for (const p of parts) {
+        c.fillText(p, x, it.y + 0.04 * size * Math.sin(2 * Math.PI * t / 1.3 - 0.157 * i));
+        x += c.measureText(p).width; i++;
       }
       i++;
     }
     c.restore();
   } },
 
-  'Halo': { maxChars: 32, draw(c, s, t, W, H) {
+  'Halo': { maxChars: 32, accent: '#F8F636', draw(c, s, t, W, H, a) {
     const size = H * 0.038 * opts.scale, k = size / 96;
     const ls = Math.min(0.04, 0.011 * (t - s.line.start)) * size;   // tracking slowly widens through the line
-    const L = layout(c, s.line.words, w => ({ font: `700 ${size}px Montserrat`, size, ls, text: w.text.toUpperCase() }), W * 0.82, 1.05, W / 2, H * opts.y);
+    const L = layout(c, s.line.words, w => F(w, size, '700 $ Montserrat', '700 $ Mukta', { upper: true, ls }), W * 0.82, 1.1, W / 2, H * opts.y);
     for (const it of L.items) {
-      const on = isOn(it.w, t), rgb = on ? '248,246,54' : '255,255,255';
-      drawItem(c, it, '#fff', [['rgb(127,123,123)', 25 * k], [`rgba(${rgb},${on ? 0.79 : 0.525})`, 34 * k], [`rgba(${rgb},.98)`, 108 * k]]);
+      const on = isOn(it.w, t), col = on ? rgb(a) : '255,255,255';
+      drawItem(c, it, '#fff', [['rgb(127,123,123)', 25 * k], [`rgba(${col},${on ? 0.79 : 0.525})`, 34 * k], [`rgba(${col},.98)`, 108 * k]]);
     }
   } },
 
-  'Script Duo': { maxChars: 24, draw(c, s, t, W, H) {
+  'Script Duo': { maxChars: 24, accent: '#FAF830', draw(c, s, t, W, H, a) {
     const size = H * 0.05 * opts.scale;
-    const L = layout(c, s.line.words, w => ({ font: `${size}px "Kaushan Script"`, size, ls: 0.008 * size, text: w.text }), W * 0.9, 0.95, W / 2, H * opts.y);
+    const L = layout(c, s.line.words, w => F(w, size, '$ "Kaushan Script"', '$ Kalam', { ls: 0.008 * size }), W * 0.9, 1.05, W / 2, H * opts.y);
     const prev = s.lines[s.index - 1];
     if (prev) {   // previous line becomes a small shimmering headline above
       const hs = size * 0.6;
-      const P = layout(c, prev.words, w => ({ font: `700 ${hs}px Oswald`, size: hs, text: w.text.toUpperCase() }), W * 0.9, 1.1, W / 2, L.top - hs * 0.55);
-      const g = shimmer(c, P.left, P.right, '#FAF830', '#FFF7D6', t, 1.2);
-      for (const it of P.items) drawItem(c, it, g, [['rgba(250,248,48,.55)', hs * 0.5]]);
+      const P = layout(c, prev.words, w => F(w, hs, '700 $ Oswald', '700 $ Mukta', { upper: true }), W * 0.9, 1.15, W / 2, L.top - hs * 0.6);
+      const g = shimmer(c, P.left, P.right, a, lighten(a, 0.8), t, 1.2);
+      for (const it of P.items) drawItem(c, it, g, [[`rgba(${rgb(a)},.55)`, hs * 0.5]]);
     }
     for (const it of L.items) {   // words fade + grow in (0.97 -> 1) over 0.3s
       const p = progress(it.w, t, 0.3);
@@ -153,49 +184,54 @@ const STYLES = {
     }
   } },
 
-  'Highlighter': { maxChars: 30, draw(c, s, t, W, H) {
+  'Highlighter': { maxChars: 30, accent: '#FF1493', draw(c, s, t, W, H, a) {
     const size = H * 0.036 * opts.scale;
-    const L = layout(c, s.line.words, w => ({ font: `600 ${size}px Inter`, size, text: w.text }), W * 0.8, 1.3, W / 2, H * opts.y);
+    const L = layout(c, s.line.words, w => F(w, size, '600 $ Inter', '600 $ Mukta'), W * 0.8, 1.35, W / 2, H * opts.y);
     const cur = [...L.items].reverse().find(it => it.w.start <= t);
-    if (cur) {   // skewed pink box wipes across the word as it is spoken
-      const pad = 0.12 * size, h = size * 1.15;
+    if (cur) {   // skewed box wipes across the word as it is spoken
+      const pad = 0.12 * size, h = size * 1.2;
       c.save(); c.translate(cur.x, cur.y); c.transform(1, 0, -0.0524, 1, 0, 0);
-      c.fillStyle = '#FF1493'; c.fillRect(-pad, -h / 2, (cur.width + 2 * pad) * progress(cur.w, t), h);
+      c.fillStyle = a; c.fillRect(-pad, -h / 2, (cur.width + 2 * pad) * progress(cur.w, t), h);
       c.restore();
     }
     for (const it of L.items) drawItem(c, it, '#fff', [['rgba(0,0,0,.35)', size * 0.12]]);
   } },
 
-  'Spotlight': { maxChars: 28, draw(c, s, t, W, H) {
+  'Spotlight': { maxChars: 28, accent: '#A0D83E', draw(c, s, t, W, H, a) {
     const size = H * 0.036 * opts.scale, k = size / 96;
-    // ponytail: keyword = longest word in the line; swap for a manual/AI pick if it matters
-    const key = s.line.words.reduce((a, w) => (w.text.length > a.text.length ? w : a));
-    const big = key.text.length >= 5;
+    // keyword: a word marked with * in the transcript, else the longest word (if 5+ letters)
+    const key = s.line.words.find(w => w.key) || s.line.words.reduce((x, w) => (w.text.length > x.text.length ? w : x));
+    const big = key.key || key.text.length >= 5;
     const L = layout(c, s.line.words, w => (w === key && big
-      ? { font: `900 ${size * 2.2}px Inter`, size: size * 2.2, text: w.text.toUpperCase() }
-      : { font: `800 ${size}px Inter`, size, text: w.text }), W * 0.9, 0.95, W / 2, H * opts.y);
-    const g = shimmer(c, L.left, L.right, '#A0D83E', '#CAE993', t, 1.5);
+      ? F(w, size * 2.2, '900 $ Inter', '800 $ Mukta', { upper: true })
+      : F(w, size, '800 $ Inter', '800 $ Mukta')), W * 0.9, 1, W / 2, H * opts.y);
+    const g = shimmer(c, L.left, L.right, a, lighten(a, 0.5), t, 1.5);
     for (const it of L.items) {
-      const a = progress(it.w, t, 0.12);
-      if (a) drawItem(c, it, it.w === key && big ? g : '#fff', [['rgba(0,0,0,.35)', 15 * k, 5 * k], ['rgba(255,255,255,.35)', 60 * k]], a);
+      const al = progress(it.w, t, 0.12);
+      if (al) drawItem(c, it, it.w === key && big ? g : '#fff', [['rgba(0,0,0,.35)', 15 * k, 5 * k], ['rgba(255,255,255,.35)', 60 * k]], al);
     }
   } },
 
-  'Wide Glow': { maxChars: 20, maxWords: 3, draw(c, s, t, W, H) {
+  'Wide Glow': { maxChars: 20, maxWords: 3, accent: '#FFFFFF', draw(c, s, t, W, H, a) {
     const size = H * 0.045 * opts.scale, k = size / 96;
-    const L = layout(c, s.line.words, w => ({ font: `800 ${size}px Saira`, stretch: 'expanded', size, text: w.text.toUpperCase() }), W * 0.88, 0.9, W / 2, H * opts.y);
+    const L = layout(c, s.line.words, w => F(w, size, '800 $ Saira', '800 $ Mukta', { upper: true, stretch: 'expanded' }), W * 0.88, 1, W / 2, H * opts.y);
     for (const it of L.items) {   // spoken word glows at full strength, the rest at half
       const m = isOn(it.w, t) ? 1 : 0.5;
-      drawItem(c, it, '#fff', [['rgba(0,0,0,.6)', 20 * k, 14 * k], [`rgba(255,255,255,${0.314 * m})`, 22 * k], [`rgba(255,255,255,${0.63 * m})`, 72 * k]]);
+      drawItem(c, it, '#fff', [['rgba(0,0,0,.6)', 20 * k, 14 * k], [`rgba(${rgb(a)},${0.314 * m})`, 22 * k], [`rgba(${rgb(a)},${0.63 * m})`, 72 * k]]);
     }
   } },
 };
 
-// ---------- state ----------
-let styleName = STYLES[q.get('style')] ? q.get('style') : 'Karaoke Box';
+// ---------- state (settings persist in localStorage) ----------
+const saved = JSON.parse(localStorage.getItem('captionStudio') || '{}');
+const opts = { y: 0.65, scale: 1, maxChars: 0, accents: {}, ...saved.opts };
+let styleName = STYLES[q.get('style')] ? q.get('style') : STYLES[saved.style] ? saved.style : 'Karaoke Box';
 let words = demoWords(DEMO, 12), demo = true, lines = [];
+const persist = () => localStorage.setItem('captionStudio', JSON.stringify({ style: styleName, opts }));
+const accent = () => opts.accents[styleName] || STYLES[styleName].accent;
+const regroup = () => { const st = STYLES[styleName]; lines = groupLines(words, opts.maxChars || st.maxChars, st.maxWords); };
+const showWords = () => ($('words').value = wordsToText(words));
 const demoStart = performance.now();
-const regroup = () => { const st = STYLES[styleName]; lines = groupLines(words, st.maxChars, st.maxWords); };
 const now = () => (q.has('t') ? +q.get('t') : video.src ? video.currentTime : ((performance.now() - demoStart) / 1000) % 13);
 
 function frame() {
@@ -204,31 +240,53 @@ function frame() {
   else { const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#2b3a4a'); g.addColorStop(1, '#0d1117'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); }
   ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
   const s = lineAt(lines, t);
-  if (s) STYLES[styleName].draw(ctx, { ...s, lines }, t, W, H);
+  if (s) STYLES[styleName].draw(ctx, { ...s, lines }, t, W, H, accent());
   $('time').textContent = t.toFixed(1) + 's';
-  if (video.duration) $('seek').value = t / video.duration;
+  if (video.duration && document.activeElement !== $('seek')) $('seek').value = t / video.duration;
   requestAnimationFrame(frame);
 }
 
 // ---------- UI ----------
+function pickStyle(name) {
+  styleName = name; regroup(); persist();
+  $('accent').value = accent();
+  document.querySelectorAll('.styles button').forEach(b => b.setAttribute('aria-pressed', b.textContent === name));
+  $('maxCharsOut').textContent = opts.maxChars || `auto (${STYLES[name].maxChars})`;
+}
 for (const name of Object.keys(STYLES)) {
   const b = document.createElement('button');
-  b.textContent = name;
-  b.onclick = () => { styleName = name; regroup(); document.querySelectorAll('.styles button').forEach(x => x.setAttribute('aria-pressed', x === b)); };
-  b.setAttribute('aria-pressed', name === styleName);
+  b.textContent = name; b.onclick = () => pickStyle(name);
   $('styles').append(b);
 }
-$('posY').oninput = e => (opts.y = +e.target.value);
-$('scale').oninput = e => (opts.scale = +e.target.value);
+$('posY').value = opts.y; $('scale').value = opts.scale; $('maxChars').value = opts.maxChars;
+$('posY').oninput = e => { opts.y = +e.target.value; persist(); };
+$('scale').oninput = e => { opts.scale = +e.target.value; persist(); };
+$('maxChars').oninput = e => { opts.maxChars = +e.target.value; pickStyle(styleName); };
+$('accent').oninput = e => { opts.accents[styleName] = e.target.value; persist(); };
+$('accentReset').onclick = () => { delete opts.accents[styleName]; pickStyle(styleName); };
 $('play').onclick = () => (video.src ? (video.paused ? video.play() : video.pause()) : status('Load a video first.'));
 $('seek').oninput = e => video.duration && (video.currentTime = e.target.value * video.duration);
+
+$('applyWords').onclick = () => {
+  try {
+    const ws = textToWords($('words').value);
+    if (!ws.length) throw new Error('no words');
+    words = ws; demo = false; regroup();
+    status(`Transcript updated: ${words.length} words, ${lines.length} lines.`);
+  } catch (err) { status('Transcript error: ' + err.message); }
+};
+$('saveWords').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(words, null, 1)], { type: 'application/json' }));
+  a.download = 'transcript.json'; a.click();
+};
 
 $('videoFile').onchange = e => {
   const f = e.target.files[0]; if (!f) return;
   video.src = URL.createObjectURL(f);
   video.onloadedmetadata = () => {
     cv.width = video.videoWidth; cv.height = video.videoHeight;
-    if (demo) { words = demoWords(DEMO, video.duration); regroup(); }
+    if (demo) { words = demoWords(DEMO, video.duration); regroup(); showWords(); }
     status(demo ? 'Video loaded. Demo text shown until you load a transcript.' : 'Video loaded.');
   };
 };
@@ -237,7 +295,7 @@ $('transcriptFile').onchange = async e => {
   try {
     const parsed = parseTranscript(JSON.parse(await f.text()));
     if (!parsed.length) throw new Error('no words with timestamps found');
-    words = parsed; demo = false; regroup();
+    words = parsed; demo = false; regroup(); showWords();
     status(`Transcript loaded: ${words.length} words, ${lines.length} lines.`);
   } catch (err) { status('Could not read transcript: ' + err.message); }
 };
@@ -273,10 +331,11 @@ $('export').onclick = async () => {
   await video.play();
 };
 
-// Canvas only draws fonts that are already loaded.
-Promise.all(['600 40px Poppins', '40px Anton', '700 40px Montserrat', '40px "Kaushan Script"', '700 40px Oswald',
-  '600 40px Inter', '800 40px Inter', '900 40px Inter', '800 40px Saira'].map(f => document.fonts.load(f).catch(() => {})))
-  .then(() => { regroup(); requestAnimationFrame(frame); });
+// Canvas only draws fonts that are already loaded (incl. their Devanagari subsets).
+Promise.all(['600 40px Poppins', '40px Anton', '700 40px Montserrat', '40px "Kaushan Script"', '700 40px Oswald', '600 40px Inter',
+  '800 40px Inter', '900 40px Inter', '800 40px Saira', '600 40px Mukta', '700 40px Mukta', '800 40px Mukta', '40px Kalam']
+  .map(f => document.fonts.load(f, 'Aa नमस्ते').catch(() => {})))
+  .then(() => { pickStyle(styleName); showWords(); requestAnimationFrame(frame); });
 </script>
 </body>
 </html>
