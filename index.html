@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Caption Studio</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@600;800;900&family=Kaushan+Script&family=Montserrat:wght@700&family=Oswald:wght@700&family=Poppins:wght@600&family=Saira:wdth,wght@125,800&display=swap">
+<style>
+  body { margin: 0; display: flex; gap: 24px; padding: 24px; background: #111; color: #eee; font: 14px system-ui, sans-serif; min-height: 100vh; box-sizing: border-box; }
+  #cv { max-height: calc(100vh - 48px); max-width: 60vw; background: #000; border-radius: 8px; }
+  aside { width: 300px; display: flex; flex-direction: column; gap: 14px; }
+  label { display: flex; flex-direction: column; gap: 4px; color: #aaa; }
+  .styles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .styles button, .row button { padding: 8px; border: 1px solid #333; background: #1c1c1c; color: #eee; border-radius: 6px; cursor: pointer; }
+  .styles button[aria-pressed=true] { border-color: #3ecf8e; background: #16392a; }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .row button { flex: 1; }
+  #export { background: #3ecf8e; color: #000; font-weight: 600; border: 0; }
+  #status { color: #888; min-height: 2.6em; }
+  input[type=range] { width: 100%; }
+</style>
+</head>
+<body>
+<canvas id="cv" width="1080" height="1920"></canvas>
+<aside>
+  <h2 style="margin:0">Caption Studio</h2>
+  <label>Video <input type="file" id="videoFile" accept="video/*"></label>
+  <label>Transcript (Whisper JSON or [{text,start,end}]) <input type="file" id="transcriptFile" accept=".json,application/json"></label>
+  <div class="styles" id="styles"></div>
+  <div class="row"><button id="play">Play / Pause</button><span id="time">0.0s</span></div>
+  <input type="range" id="seek" min="0" max="1" step="0.01" value="0">
+  <label>Vertical position <input type="range" id="posY" min="0.15" max="0.9" step="0.01" value="0.65"></label>
+  <label>Size <input type="range" id="scale" min="0.5" max="2" step="0.05" value="1"></label>
+  <div class="row"><button id="export">Export video</button></div>
+  <div id="status">Demo text shown. Load a video and its transcript.</div>
+</aside>
+
+<script src="engine.js"></script>
+<script>
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const video = document.createElement('video');
+video.playsInline = true;
+const $ = id => document.getElementById(id);
+const status = s => ($('status').textContent = s);
+const DEMO = 'Hello and welcome to Caption Studio. Pick a style on the right, load your own video and transcript, then export.';
+const q = new URLSearchParams(location.search);       // ?style=Wave&t=2.5 freezes a frame (used for screenshots)
+const opts = { y: 0.65, scale: 1 };
+
+// ---------- drawing helpers ----------
+function setFont(c, f) { c.font = f.font; c.fontStretch = f.stretch || 'normal'; c.letterSpacing = (f.ls || 0) + 'px'; }
+
+// Wrap words into centred rows. fontOf(word) -> {font, size, text, ls?, stretch?}
+function layout(c, words, fontOf, maxW, lh, cx, cy) {
+  const items = words.map(w => { const f = fontOf(w); setFont(c, f); return { w, f, width: c.measureText(f.text).width }; });
+  const rows = [];
+  let row = null;
+  for (const it of items) {
+    setFont(c, it.f);
+    const sp = c.measureText(' ').width;
+    if (row && row.width + sp + it.width > maxW) row = null;
+    if (!row) rows.push(row = { items: [], width: 0, size: 0 });
+    else row.width += sp;
+    it.rel = row.width; row.width += it.width; row.size = Math.max(row.size, it.f.size); row.items.push(it);
+  }
+  const total = rows.reduce((h, r) => h + r.size * lh, 0);
+  let y = cy - total / 2;
+  for (const r of rows) {
+    const h = r.size * lh;
+    for (const it of r.items) { it.x = cx - r.width / 2 + it.rel; it.y = y + h / 2; }
+    y += h;
+  }
+  return { items, top: cy - total / 2, bottom: cy + total / 2,
+    left: Math.min(...rows.map(r => cx - r.width / 2)), right: Math.max(...rows.map(r => cx + r.width / 2)) };
+}
+
+// Fill text once per glow layer ([colour, blur, offsetY]), then a clean pass on top.
+function drawItem(c, it, fill, glow = [], alpha = 1) {
+  setFont(c, it.f);
+  c.globalAlpha = alpha;
+  c.fillStyle = fill;
+  for (const [col, blur, oy = 0] of glow) {
+    c.save(); c.shadowColor = col; c.shadowBlur = blur; c.shadowOffsetY = oy; c.fillText(it.f.text, it.x, it.y); c.restore();
+  }
+  c.fillText(it.f.text, it.x, it.y);
+  c.globalAlpha = 1;
+}
+
+// Horizontal gradient with a light band sweeping across every `period` seconds.
+function shimmer(c, x0, x1, base, band, t, period) {
+  const g = c.createLinearGradient(x0, 0, x1, 0), p = ((t / period) % 1) * 1.4 - 0.2;
+  g.addColorStop(0, base); g.addColorStop(1, base);
+  for (const [o, col] of [[p - 0.15, base], [p, band], [p + 0.15, base]]) if (o > 0 && o < 1) g.addColorStop(o, col);
+  return g;
+}
+
+const isOn = (w, t) => t >= w.start && t < w.end + 0.05;
+
+// ---------- styles (measured looks, own implementation) ----------
+// draw(c, s, t, W, H): s = {line, index, lines}; size is a fraction of frame height.
+const STYLES = {
+  'Karaoke Box': { maxChars: 26, draw(c, s, t, W, H) {
+    const size = H * 0.036 * opts.scale;
+    const L = layout(c, s.line.words, w => ({ font: `600 ${size}px Poppins`, size, text: w.text }), W * 0.86, 1.25, W / 2, H * opts.y);
+    c.fillStyle = '#fff';
+    c.beginPath(); c.roundRect(L.left - 0.375 * size, L.top - 0.1 * size, L.right - L.left + 0.75 * size, L.bottom - L.top + 0.2 * size, 0.15 * size); c.fill();
+    for (const it of L.items) { drawItem(c, it, 'rgba(31,32,34,.25)'); drawItem(c, it, '#000', [], progress(it.w, t, 0.18)); }
+  } },
+
+  'Wave': { maxChars: 30, draw(c, s, t, W, H) {
+    const size = H * 0.042 * opts.scale, k = size / 96;
+    const L = layout(c, s.line.words, w => ({ font: `${size}px Anton`, size, text: w.text.toUpperCase() }), W * 0.88, 1.15, W / 2, H * opts.y);
+    c.save(); c.fillStyle = '#FFF368'; c.shadowColor = 'rgba(255,243,104,.75)'; c.shadowBlur = 30 * k;
+    let i = 0;
+    for (const it of L.items) {
+      setFont(c, it.f);
+      let x = it.x;
+      for (const ch of it.f.text) {   // each letter rides a sine wave, phase-shifted along the line
+        c.fillText(ch, x, it.y + 0.04 * size * Math.sin(2 * Math.PI * t / 1.3 - 0.157 * i));
+        x += c.measureText(ch).width; i++;
+      }
+      i++;
+    }
+    c.restore();
+  } },
+
+  'Halo': { maxChars: 32, draw(c, s, t, W, H) {
+    const size = H * 0.038 * opts.scale, k = size / 96;
+    const ls = Math.min(0.04, 0.011 * (t - s.line.start)) * size;   // tracking slowly widens through the line
+    const L = layout(c, s.line.words, w => ({ font: `700 ${size}px Montserrat`, size, ls, text: w.text.toUpperCase() }), W * 0.82, 1.05, W / 2, H * opts.y);
+    for (const it of L.items) {
+      const on = isOn(it.w, t), rgb = on ? '248,246,54' : '255,255,255';
+      drawItem(c, it, '#fff', [['rgb(127,123,123)', 25 * k], [`rgba(${rgb},${on ? 0.79 : 0.525})`, 34 * k], [`rgba(${rgb},.98)`, 108 * k]]);
+    }
+  } },
+
+  'Script Duo': { maxChars: 24, draw(c, s, t, W, H) {
+    const size = H * 0.05 * opts.scale;
+    const L = layout(c, s.line.words, w => ({ font: `${size}px "Kaushan Script"`, size, ls: 0.008 * size, text: w.text }), W * 0.9, 0.95, W / 2, H * opts.y);
+    const prev = s.lines[s.index - 1];
+    if (prev) {   // previous line becomes a small shimmering headline above
+      const hs = size * 0.6;
+      const P = layout(c, prev.words, w => ({ font: `700 ${hs}px Oswald`, size: hs, text: w.text.toUpperCase() }), W * 0.9, 1.1, W / 2, L.top - hs * 0.55);
+      const g = shimmer(c, P.left, P.right, '#FAF830', '#FFF7D6', t, 1.2);
+      for (const it of P.items) drawItem(c, it, g, [['rgba(250,248,48,.55)', hs * 0.5]]);
+    }
+    for (const it of L.items) {   // words fade + grow in (0.97 -> 1) over 0.3s
+      const p = progress(it.w, t, 0.3);
+      if (!p) continue;
+      const sc = 0.97 + 0.03 * p, cx = it.x + it.width / 2;
+      c.save(); c.translate(cx, it.y); c.scale(sc, sc); c.translate(-cx, -it.y);
+      drawItem(c, it, '#fff', [['rgba(0,0,0,.4)', size * 0.15]], p);
+      c.restore();
+    }
+  } },
+
+  'Highlighter': { maxChars: 30, draw(c, s, t, W, H) {
+    const size = H * 0.036 * opts.scale;
+    const L = layout(c, s.line.words, w => ({ font: `600 ${size}px Inter`, size, text: w.text }), W * 0.8, 1.3, W / 2, H * opts.y);
+    const cur = [...L.items].reverse().find(it => it.w.start <= t);
+    if (cur) {   // skewed pink box wipes across the word as it is spoken
+      const pad = 0.12 * size, h = size * 1.15;
+      c.save(); c.translate(cur.x, cur.y); c.transform(1, 0, -0.0524, 1, 0, 0);
+      c.fillStyle = '#FF1493'; c.fillRect(-pad, -h / 2, (cur.width + 2 * pad) * progress(cur.w, t), h);
+      c.restore();
+    }
+    for (const it of L.items) drawItem(c, it, '#fff', [['rgba(0,0,0,.35)', size * 0.12]]);
+  } },
+
+  'Spotlight': { maxChars: 28, draw(c, s, t, W, H) {
+    const size = H * 0.036 * opts.scale, k = size / 96;
+    // ponytail: keyword = longest word in the line; swap for a manual/AI pick if it matters
+    const key = s.line.words.reduce((a, w) => (w.text.length > a.text.length ? w : a));
+    const big = key.text.length >= 5;
+    const L = layout(c, s.line.words, w => (w === key && big
+      ? { font: `900 ${size * 2.2}px Inter`, size: size * 2.2, text: w.text.toUpperCase() }
+      : { font: `800 ${size}px Inter`, size, text: w.text }), W * 0.9, 0.95, W / 2, H * opts.y);
+    const g = shimmer(c, L.left, L.right, '#A0D83E', '#CAE993', t, 1.5);
+    for (const it of L.items) {
+      const a = progress(it.w, t, 0.12);
+      if (a) drawItem(c, it, it.w === key && big ? g : '#fff', [['rgba(0,0,0,.35)', 15 * k, 5 * k], ['rgba(255,255,255,.35)', 60 * k]], a);
+    }
+  } },
+
+  'Wide Glow': { maxChars: 20, maxWords: 3, draw(c, s, t, W, H) {
+    const size = H * 0.045 * opts.scale, k = size / 96;
+    const L = layout(c, s.line.words, w => ({ font: `800 ${size}px Saira`, stretch: 'expanded', size, text: w.text.toUpperCase() }), W * 0.88, 0.9, W / 2, H * opts.y);
+    for (const it of L.items) {   // spoken word glows at full strength, the rest at half
+      const m = isOn(it.w, t) ? 1 : 0.5;
+      drawItem(c, it, '#fff', [['rgba(0,0,0,.6)', 20 * k, 14 * k], [`rgba(255,255,255,${0.314 * m})`, 22 * k], [`rgba(255,255,255,${0.63 * m})`, 72 * k]]);
+    }
+  } },
+};
+
+// ---------- state ----------
+let styleName = STYLES[q.get('style')] ? q.get('style') : 'Karaoke Box';
+let words = demoWords(DEMO, 12), demo = true, lines = [];
+const demoStart = performance.now();
+const regroup = () => { const st = STYLES[styleName]; lines = groupLines(words, st.maxChars, st.maxWords); };
+const now = () => (q.has('t') ? +q.get('t') : video.src ? video.currentTime : ((performance.now() - demoStart) / 1000) % 13);
+
+function frame() {
+  const W = cv.width, H = cv.height, t = now();
+  if (video.src && video.readyState >= 2) ctx.drawImage(video, 0, 0, W, H);
+  else { const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#2b3a4a'); g.addColorStop(1, '#0d1117'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); }
+  ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+  const s = lineAt(lines, t);
+  if (s) STYLES[styleName].draw(ctx, { ...s, lines }, t, W, H);
+  $('time').textContent = t.toFixed(1) + 's';
+  if (video.duration) $('seek').value = t / video.duration;
+  requestAnimationFrame(frame);
+}
+
+// ---------- UI ----------
+for (const name of Object.keys(STYLES)) {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.onclick = () => { styleName = name; regroup(); document.querySelectorAll('.styles button').forEach(x => x.setAttribute('aria-pressed', x === b)); };
+  b.setAttribute('aria-pressed', name === styleName);
+  $('styles').append(b);
+}
+$('posY').oninput = e => (opts.y = +e.target.value);
+$('scale').oninput = e => (opts.scale = +e.target.value);
+$('play').onclick = () => (video.src ? (video.paused ? video.play() : video.pause()) : status('Load a video first.'));
+$('seek').oninput = e => video.duration && (video.currentTime = e.target.value * video.duration);
+
+$('videoFile').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  video.src = URL.createObjectURL(f);
+  video.onloadedmetadata = () => {
+    cv.width = video.videoWidth; cv.height = video.videoHeight;
+    if (demo) { words = demoWords(DEMO, video.duration); regroup(); }
+    status(demo ? 'Video loaded. Demo text shown until you load a transcript.' : 'Video loaded.');
+  };
+};
+$('transcriptFile').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const parsed = parseTranscript(JSON.parse(await f.text()));
+    if (!parsed.length) throw new Error('no words with timestamps found');
+    words = parsed; demo = false; regroup();
+    status(`Transcript loaded: ${words.length} words, ${lines.length} lines.`);
+  } catch (err) { status('Could not read transcript: ' + err.message); }
+};
+
+// Export: record the canvas + the video's audio in real time while it plays once.
+// ponytail: real-time recording (export takes as long as the video); use offline ffmpeg frame rendering if that's too slow.
+let audioCtx, audioDest;
+$('export').onclick = async () => {
+  if (!video.src) return status('Load a video first.');
+  if (!audioCtx) {
+    audioCtx = new AudioContext();
+    const src = audioCtx.createMediaElementSource(video);
+    audioDest = audioCtx.createMediaStreamDestination();
+    src.connect(audioDest); src.connect(audioCtx.destination);
+  }
+  await audioCtx.resume();
+  const mime = ['video/mp4;codecs=avc1,mp4a.40.2', 'video/webm;codecs=vp9,opus', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m));
+  const stream = new MediaStream([...cv.captureStream(30).getVideoTracks(), ...audioDest.stream.getAudioTracks()]);
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12e6 }), chunks = [];
+  rec.ondataavailable = e => chunks.push(e.data);
+  rec.onstop = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(chunks, { type: mime }));
+    a.download = `captions-${styleName.replace(/\s+/g, '-').toLowerCase()}.${mime.startsWith('video/mp4') ? 'mp4' : 'webm'}`;
+    a.click();
+    status('Export finished: ' + a.download);
+  };
+  video.pause(); video.currentTime = 0;
+  await new Promise(r => (video.onseeked = r));
+  video.onended = () => rec.state === 'recording' && rec.stop();
+  rec.start(1000);
+  status('Exporting… keep this tab visible until the video ends.');
+  await video.play();
+};
+
+// Canvas only draws fonts that are already loaded.
+Promise.all(['600 40px Poppins', '40px Anton', '700 40px Montserrat', '40px "Kaushan Script"', '700 40px Oswald',
+  '600 40px Inter', '800 40px Inter', '900 40px Inter', '800 40px Saira'].map(f => document.fonts.load(f).catch(() => {})))
+  .then(() => { regroup(); requestAnimationFrame(frame); });
+</script>
+</body>
+</html>
